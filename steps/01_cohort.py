@@ -41,25 +41,23 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
-    out = results_dir(args.results)
-    log.info("writing to %s", out)
-
     if args.inspect:
-        # --inspect must never print cell values: an extract with no header row
-        # will hand you the first data row as column names, and you will print a
-        # real participant ID into a log. Report the schema, then stop.
+        # --inspect must never print cell values or create output directories:
+        # an extract with no header row will hand you the first data row as
+        # column names, and you will print a real participant ID into a log.
         raise NotImplementedError(
             "TODO(schema): implement --inspect once the extract is available. "
             "Report column names and row counts only, and add a test that the "
             "output contains no value from the fixture. See docs/PSEUDOCODE.md#step-01."
         )
 
-    # Deliberately raises rather than guessing at the schema. A driver that
-    # invents column names returns plausible garbage months later; one that
-    # refuses to run tells you exactly what is missing.
+    # Deliberately raises rather than guessing at the schema before creating
+    # any dated results directory.
     raise NotImplementedError(
         "TODO(schema): waiting on the data extract. Recipe in docs/PSEUDOCODE.md#step-01."
     )
+    out = results_dir(args.results)
+    log.info("writing to %s", out)
 
 
 if __name__ == "__main__":
