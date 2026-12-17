@@ -66,6 +66,18 @@ genes.tsv.gz
 *.ndpi
 *.czi
 *.nd2
+# Space Ranger 3.x/4.x Visium HD run directories, cell-segmentation polygons,
+# patient CytAssist/H&E tissue alignment images, QC summaries, and Arrow tables:
+**/outs/
+*.geojson
+*.arrow
+cytassist_image.tiff
+tissue_hires_image.png
+tissue_lowres_image.png
+aligned_fiducials.jpg
+aligned_tissue_image.jpg
+detected_tissue_image.jpg
+web_summary.html
 
 # ---- Cluster job output: never commit. See CONVENTIONS.md#data ----
 *.stdout

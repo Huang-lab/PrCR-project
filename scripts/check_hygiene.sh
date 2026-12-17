@@ -145,18 +145,19 @@ if [ -n "$SECRETS" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Absolute machine-local paths in code.
+# 5. Absolute machine-local and cluster paths in code.
 #    Checked in code only - docs legitimately quote paths as examples.
-#    A path under /Users or /home is unrunnable on any other machine and leaks
-#    the author's local layout.
+#    A path under /Users, /home, /sc/arion, /hpc/users, or C:\Users is
+#    unrunnable on other machines and leaks local or cluster layout.
 # ---------------------------------------------------------------------------
+PATH_RE='(/Users/|/home/[A-Za-z0-9._-]+/|/sc/arion/|/hpc/users/|[A-Za-z]:\\+Users\\+)'
 CODE=$(printf '%s\n' "$FILES" | grep -E '\.(py|R|r|rs|sh|bash|zsh|ipynb|ya?ml|toml|json|nf|config)$' | grep -v '^scripts/' || true)
 PATHS=""
 if [ -n "$CODE" ]; then
     while IFS= read -r f; do
         [ -f "$f" ] || continue
         allowed "$f" && continue
-        hits=$(grep -nE '(/Users/|/home/[a-z0-9_-]+/|C:\\\\Users\\\\)' "$f" 2>/dev/null | head -3 || true)
+        hits=$(grep -nE "$PATH_RE" "$f" 2>/dev/null | head -3 || true)
         if [ -n "$hits" ]; then
             PATHS="$PATHS$f: $hits
 "
@@ -166,7 +167,30 @@ $CODE
 EOF
 fi
 if [ -n "$PATHS" ]; then
-    fail "Hardcoded machine-local paths - parameterize or move to a config file:" "$PATHS"
+    fail "Hardcoded machine-local or cluster paths - parameterize or move to a config file:" "$PATHS"
+fi
+
+# ---------------------------------------------------------------------------
+# 5b. Controlled-tier workspace and cloud bucket identifiers (wb-*, aou-rw-*,
+#     fc-* UUID buckets, gs:// URIs). Reported strictly as file:line so values
+#     never appear in CI logs. Kept identical to scan_history.sh.
+# ---------------------------------------------------------------------------
+ID_RE='(^|[^A-Za-z0-9_-])(wb-[a-z]+(-[a-z]+){1,2}-[0-9]{4}|aou-rw-[0-9a-f]{8}|fc-(secure-)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})([^A-Za-z0-9_-]|$)|(^|[^A-Za-z0-9._-])gs://[A-Za-z0-9._-]+'
+CLOUD_IDS=""
+while IFS= read -r f; do
+    [ -f "$f" ] || continue
+    allowed "$f" && continue
+    case "$f" in scripts/check_hygiene.sh|scripts/scan_history.sh) continue ;; esac
+    hit=$(grep -niEIm1 "$ID_RE" "$f" 2>/dev/null || true)
+    if [ -n "$hit" ]; then
+        CLOUD_IDS="$CLOUD_IDS$f:${hit%%:*}
+"
+    fi
+done <<EOF
+$FILES
+EOF
+if [ -n "$CLOUD_IDS" ]; then
+    fail "Workspace or cloud bucket identifier (file:line; value withheld). Read from environment variables instead:" "$CLOUD_IDS"
 fi
 
 # ---------------------------------------------------------------------------
@@ -185,21 +209,49 @@ fi
 
 # ---------------------------------------------------------------------------
 # 7. Notebooks with output cells. Output makes diffs unreviewable and can
-#    contain participant-level values.
+#    contain participant-level values. Output cells naming person_id,
+#    patient_id, participant_id, or MRN fail CI; generic outputs emit a warning.
 # ---------------------------------------------------------------------------
+nb_output_names_patient_id() {
+    awk '
+        { if (!anchored) all[NR] = $0 }
+        !inside && /^[[:space:]]*"outputs"[[:space:]]*:[[:space:]]*\[/ {
+            anchored = 1
+            if ($0 ~ /\[[[:space:]]*$/) { match($0, /^[[:space:]]*/); depth = RLENGTH; inside = 1 }
+            else print
+            next
+        }
+        inside {
+            match($0, /^[[:space:]]*/)
+            if (RLENGTH == depth && $0 ~ /^[[:space:]]*\],?[[:space:]]*$/) { inside = 0; next }
+            print
+        }
+        END { if (!anchored) for (i = 1; i <= NR; i++) print all[i] }
+    ' | grep -iE '(^|[^A-Za-z0-9_])(person_id|patient_id|participant_id|mrn)([^A-Za-z0-9_]|$)' >/dev/null
+}
+
 NB=$(printf '%s\n' "$FILES" | grep -E '\.ipynb$' || true)
 NB_WITH_OUTPUT=""
+NB_WITH_PATIENT_ID=""
 if [ -n "$NB" ]; then
     while IFS= read -r f; do
         [ -f "$f" ] || continue
         allowed "$f" && continue
         if grep -q '"output_type"' "$f" 2>/dev/null; then
-            NB_WITH_OUTPUT="$NB_WITH_OUTPUT$f
+            if nb_output_names_patient_id <"$f"; then
+                NB_WITH_PATIENT_ID="$NB_WITH_PATIENT_ID$f
 "
+            else
+                NB_WITH_OUTPUT="$NB_WITH_OUTPUT$f
+"
+            fi
         fi
     done <<EOF
 $NB
 EOF
+fi
+if [ -n "$NB_WITH_PATIENT_ID" ]; then
+    fail "Notebook stored output names a patient/participant identifier column (strip outputs with nbstripout):" "$NB_WITH_PATIENT_ID"
 fi
 if [ -n "$NB_WITH_OUTPUT" ]; then
     warn "WARN: notebooks with stored output (nbstripout, or build them from builders/*.py):"

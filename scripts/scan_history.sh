@@ -70,6 +70,28 @@ PATTERNS=(
     '://[^/[:space:]:@]+:[^/[:space:]@]+@'
 )
 
+# Controlled-tier workspace and cloud bucket identifiers; reported as path:line
+# without echoing matched values. Kept identical to scripts/check_hygiene.sh.
+ID_RE='(^|[^A-Za-z0-9_-])(wb-[a-z]+(-[a-z]+){1,2}-[0-9]{4}|aou-rw-[0-9a-f]{8}|fc-(secure-)?[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12})([^A-Za-z0-9_-]|$)|(^|[^A-Za-z0-9._-])gs://[A-Za-z0-9._-]+'
+
+nb_output_names_patient_id() {
+    awk '
+        { if (!anchored) all[NR] = $0 }
+        !inside && /^[[:space:]]*"outputs"[[:space:]]*:[[:space:]]*\[/ {
+            anchored = 1
+            if ($0 ~ /\[[[:space:]]*$/) { match($0, /^[[:space:]]*/); depth = RLENGTH; inside = 1 }
+            else print
+            next
+        }
+        inside {
+            match($0, /^[[:space:]]*/)
+            if (RLENGTH == depth && $0 ~ /^[[:space:]]*\],?[[:space:]]*$/) { inside = 0; next }
+            print
+        }
+        END { if (!anchored) for (i = 1; i <= NR; i++) print all[i] }
+    ' | grep -iE '(^|[^A-Za-z0-9_])(person_id|patient_id|participant_id|mrn)([^A-Za-z0-9_]|$)' >/dev/null
+}
+
 # Paths excluded from the content scan: the scanner itself, plus anything listed
 # one pathspec per line in .scanignore (documentation that quotes paths as
 # examples, test fixtures with synthetic identifiers).
@@ -104,15 +126,35 @@ else
 fi
 
 hdr "3. Sensitive patterns in the current tree"
+SEC=0
 for p in "${PATTERNS[@]}"; do
-    hits=$(git grep -nIE "$p" -- ':!scripts/scan_history.sh' ':!scripts/check_hygiene.sh' 2>/dev/null | head -5 || true)
+    hits=$(git grep -nIE "$p" -- "${EXCLUDES[@]}" 2>/dev/null | head -5 || true)
     if [ -n "$hits" ]; then
         red "pattern: $p"
         printf '%s\n' "$hits"
-        FOUND=1
+        FOUND=1; SEC=1
     fi
 done
-[ "$FOUND" -eq 0 ] && ok "None in the current tree."
+hits=$(git grep -niIE "$ID_RE" -- "${EXCLUDES[@]}" 2>/dev/null | cut -d: -f1,2 | head -10 || true)
+if [ -n "$hits" ]; then
+    red "Workspace or cloud bucket identifier (path:line, value withheld)"
+    printf '%s\n' "$hits"
+    FOUND=1; SEC=1
+fi
+hits=""
+while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    if grep -q '"output_type"' "$f" 2>/dev/null && nb_output_names_patient_id <"$f"; then
+        hits="$hits$f
+"
+    fi
+done < <(git grep -lIiE '(person_id|patient_id|participant_id|mrn)' -- '*.ipynb' "${EXCLUDES[@]}" 2>/dev/null || true)
+if [ -n "$hits" ]; then
+    red "Notebook stored output names a patient/participant identifier column:"
+    printf '%s' "$hits"
+    FOUND=1; SEC=1
+fi
+[ "$SEC" -eq 0 ] && ok "None in the current tree."
 
 if [ "$FULL" -eq 1 ]; then
     hdr "4. Sensitive patterns across ALL history (slow)"
@@ -120,16 +162,41 @@ if [ "$FULL" -eq 1 ]; then
     if [ -z "$REVS" ]; then
         ok "No commits."
     else
+        SEC=0
         for p in "${PATTERNS[@]}"; do
             # shellcheck disable=SC2086
-            hits=$(git grep -nIE "$p" $REVS -- ':!scripts/scan_history.sh' ':!scripts/check_hygiene.sh' 2>/dev/null | head -5 || true)
+            hits=$(git grep -nIE "$p" $REVS -- "${EXCLUDES[@]}" 2>/dev/null | head -5 || true)
             if [ -n "$hits" ]; then
                 red "pattern: $p"
                 printf '%s\n' "$hits"
-                FOUND=1
+                FOUND=1; SEC=1
             fi
         done
-        [ "$FOUND" -eq 0 ] && ok "None anywhere in history."
+        # shellcheck disable=SC2086
+        hits=$(git grep -niIE "$ID_RE" $REVS -- "${EXCLUDES[@]}" 2>/dev/null | cut -d: -f2,3 | sort | uniq -c | sort -rn | head -10 || true)
+        if [ -n "$hits" ]; then
+            red "Workspace or cloud bucket identifier (commits, path:line, value withheld)"
+            printf '%s\n' "$hits"
+            FOUND=1; SEC=1
+        fi
+        SEEN=" "
+        hits=""
+        while IFS= read -r rp; do
+            [ -n "$rp" ] || continue
+            blob=$(git rev-parse -q --verify "$rp" 2>/dev/null) || continue
+            case "$SEEN" in *" $blob "*) continue ;; esac
+            SEEN="$SEEN$blob "
+            if git cat-file blob "$blob" | grep -q '"output_type"' && git cat-file blob "$blob" | nb_output_names_patient_id; then
+                hits="$hits${rp#*:}
+"
+            fi
+        done < <(git grep -lIiE '(person_id|patient_id|participant_id|mrn)' $REVS -- '*.ipynb' "${EXCLUDES[@]}" 2>/dev/null || true)
+        if [ -n "$hits" ]; then
+            red "Notebook stored output names a patient/participant identifier column (versions and file):"
+            printf '%s' "$hits" | sort | uniq -c | sort -rn | head -10
+            FOUND=1; SEC=1
+        fi
+        [ "$SEC" -eq 0 ] && ok "None anywhere in history."
     fi
 else
     hdr "4. Full-history content scan"
@@ -155,4 +222,4 @@ cat <<'TXT'
   5. If the repo was ever public, treat the content as public permanently.
 TXT
 
-exit 0
+exit "$FOUND"
