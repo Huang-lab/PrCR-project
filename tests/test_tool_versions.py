@@ -1,33 +1,15 @@
-"""One version of every tool that gates CI.
+"""One version of every tool that gates CI, pinned in one file (`requirements-dev.txt`).
 
-A gate a developer cannot reproduce is a gate that wastes their afternoon. This
-repository had two ruffs: `.pre-commit-config.yaml` pinned
-`astral-sh/ruff-pre-commit` at `v0.6.9`, and CI installed `ruff>=0.5` from
-`[project.optional-dependencies].dev` and therefore resolved to whatever was
-newest. Ordinary code passed the hook and failed the build:
-
-    $ cat demo.py
-    def parse_ids(text: str) -> list[str]:
-        head, tail = text.split(",", 1)
-        return PATTERN.findall(tail)
-
-    $ ruff-0.6.9  check demo.py      # what `pre-commit run` used
-    All checks passed!
-
-    $ ruff-0.16.5 check demo.py      # what CI installed
-    RUF059 Unpacked variable `head` is never used
-    Found 1 error.
-
-Sixty rules in the selected families (E, F, W, I, B, UP, SIM, PTH, RUF) exist in
-0.16.5 and not in 0.6.9, and `ruff format`'s output has changed across that
-range too, so `ruff format --check` can fail on code the hook just formatted.
-
-These tests are deliberately dumb string checks rather than a YAML parse: they
-run with no dependency beyond pytest, in a repository whose whole point is to be
-copied into projects that may not want one.
-
-Mutation-checked: restoring either half of the split fails the matching test.
+Dependabot PR #3 (`Bump ruff from 0.16.5 to 0.17.6`) failed CI immediately on
+repository creation because `ruff==0.16.5` was written in both `pyproject.toml`
+and `.github/workflows/ci.yml`, and Dependabot only updates one file per PR.
+Writing dev pins in `requirements-dev.txt` (referenced dynamically by
+`pyproject.toml` and installed directly by `ci.yml`'s fallback branch) ensures
+Dependabot, `pip install -e '.[dev]'`, CI, and local pre-commit hooks all share
+one version from one file.
 """
+
+from __future__ import annotations
 
 import re
 from pathlib import Path
@@ -38,98 +20,85 @@ ROOT = Path(__file__).parent.parent
 PRE_COMMIT = ROOT / ".pre-commit-config.yaml"
 PYPROJECT = ROOT / "pyproject.toml"
 CI = ROOT / ".github" / "workflows" / "ci.yml"
+REQUIREMENTS_DEV = ROOT / "requirements-dev.txt"
 
-# Tools that gate CI and also run in a pre-commit hook, so a version split
-# between the two is invisible until the build goes red. Add to this when a
-# tool acquires both roles.
 GATING_TOOLS = ["ruff"]
 
 
-def _dev_dependencies() -> list:
-    """The `dev` extra's requirement strings, read without tomllib.
-
-    `tomllib` is 3.11+ and this template supports 3.10, so the block is sliced
-    out by hand. It is four lines of a file this repository owns.
-    """
-    text = PYPROJECT.read_text()
-    match = re.search(r"^dev\s*=\s*\[(.*?)^\]", text, re.MULTILINE | re.DOTALL)
-    assert match, "pyproject.toml has no `dev = [...]` block"
+def _dev_dependencies() -> list[str]:
+    """Requirement lines in `requirements-dev.txt`, the single dev-pin file."""
+    assert REQUIREMENTS_DEV.is_file(), "requirements-dev.txt is missing"
     reqs = []
-    for line in match.group(1).splitlines():
-        line = line.split("#", 1)[0].strip().rstrip(",").strip()
-        if line.startswith(('"', "'")):
-            reqs.append(line.strip("\"'"))
+    for raw in REQUIREMENTS_DEV.read_text().splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if line:
+            reqs.append(line)
     return reqs
+
+
+def test_dynamic_dev_extra_points_to_requirements_dev():
+    """`pip install -e '.[dev]'` must read `requirements-dev.txt` dynamically."""
+    text = PYPROJECT.read_text()
+    assert re.search(r'^dynamic\s*=\s*\[\s*"optional-dependencies"\s*\]', text, re.MULTILINE), (
+        'pyproject.toml must declare dynamic = ["optional-dependencies"]'
+    )
+    assert not re.search(r"^\[project\.optional-dependencies\]", text, re.MULTILINE), (
+        "pyproject.toml must not carry a second static [project.optional-dependencies] table"
+    )
+    assert re.search(
+        r'^dev\s*=\s*\{\s*file\s*=\s*\[\s*"requirements-dev\.txt"\s*\]\s*\}',
+        text,
+        re.MULTILINE,
+    ), "pyproject.toml must point dynamic dev extra to requirements-dev.txt"
+
+
+def test_pep639_spdx_license_string():
+    """Use PEP 639 SPDX string `license = "MIT"` instead of deprecated TOML table."""
+    text = PYPROJECT.read_text()
+    assert re.search(r'^license\s*=\s*"MIT"\s*$', text, re.MULTILINE), (
+        'pyproject.toml must use PEP 639 `license = "MIT"` rather than deprecated `{ text = ... }`'
+    )
 
 
 @pytest.mark.parametrize("tool", GATING_TOOLS)
 def test_gating_tool_is_pinned_exactly(tool):
-    """`tool==X.Y.Z`, not `tool>=X.Y`.
-
-    A floor is not a version. Two people installing on different days get
-    different linters, and so does CI.
-    """
+    """`tool==X.Y.Z`, not `tool>=X.Y`."""
     reqs = [r for r in _dev_dependencies() if re.match(rf"^{tool}\b", r)]
-    assert reqs, f"{tool} is not in the dev extra of pyproject.toml"
+    assert reqs, f"{tool} is not in requirements-dev.txt"
     for req in reqs:
-        assert "==" in req, (
-            f"{req!r} is a floor, not a pin. CI resolves it to whatever is "
-            f"newest that day; a developer resolves it to whatever they "
-            f"installed. Pin it and let dependabot propose the bump."
-        )
+        assert "==" in req, f"{req!r} is a floor, not an exact == pin"
 
 
 @pytest.mark.parametrize("tool", GATING_TOOLS)
 def test_gating_tool_has_no_second_version_in_pre_commit(tool):
-    """No remote pre-commit hook supplies a tool the dev extra already pins.
-
-    A `rev:` in `.pre-commit-config.yaml` is a second, independent version of
-    the same binary, and nothing keeps the two in step -- dependabot does not
-    read pre-commit configs at all. A `repo: local` hook running the tool from
-    the project environment has one version by construction.
-    """
+    """No remote pre-commit hook supplies a tool `requirements-dev.txt` already pins."""
     text = PRE_COMMIT.read_text()
     offenders = [
         line.strip()
         for line in text.splitlines()
         if line.strip().startswith("- repo:") and tool in line
     ]
-    assert not offenders, (
-        f"{offenders} pins its own {tool}, while pyproject.toml pins another. "
-        f"Use a `repo: local` hook with `entry: {tool} ...` and "
-        f"`language: system` so the hook and CI are the same binary."
-    )
+    assert not offenders, f"{offenders} pins a second {tool} in .pre-commit-config.yaml"
 
 
 @pytest.mark.parametrize("tool", GATING_TOOLS)
 def test_pre_commit_actually_runs_the_tool(tool):
-    """The split is not fixed by deleting the hook.
-
-    Removing `ruff-pre-commit` and putting nothing back would pass the test
-    above and quietly stop linting before commit, which is worse than the
-    version skew it was meant to fix.
-    """
+    """The split is not fixed by deleting the local pre-commit hook."""
     text = PRE_COMMIT.read_text()
     assert re.search(rf"^\s*entry:\s*{tool}\b", text, re.MULTILINE), (
         f".pre-commit-config.yaml has no local hook running {tool}"
     )
 
 
-def _versions_named(tool: str, path: Path) -> set:
-    """Every `tool==X.Y.Z` version string appearing in `path`."""
+def _versions_named(tool: str, path: Path) -> set[str]:
+    if not path.is_file():
+        return set()
     return set(re.findall(rf"{tool}\s*==\s*([0-9][0-9A-Za-z.\-]*)", path.read_text()))
 
 
 @pytest.mark.parametrize("tool", GATING_TOOLS)
 def test_ci_does_not_install_the_tool_unpinned(tool):
-    """No bare `pip install ... ruff` anywhere in CI.
-
-    `pip install ruff` resolves to the newest release regardless of what
-    pyproject.toml pins, which reintroduces the split one line below the fix.
-    The `requirements.txt` branch is the one that had it: a repo built from
-    this template without a pyproject.toml still linted against whatever was
-    newest that morning.
-    """
+    """No bare `pip install ... ruff` anywhere in CI."""
     for line in CI.read_text().splitlines():
         stripped = line.split("#", 1)[0].strip()
         if not stripped.startswith("pip install"):
@@ -141,22 +110,14 @@ def test_ci_does_not_install_the_tool_unpinned(tool):
 
 
 @pytest.mark.parametrize("tool", GATING_TOOLS)
-def test_every_named_version_of_the_tool_agrees(tool):
-    """One version string, however many files have to name it.
-
-    A repository with no pyproject.toml has nowhere else to pin a dev tool, so
-    ci.yml names the version too. Two mentions are fine; two *versions* are the
-    bug. This is the assertion that keeps them honest.
-    """
+def test_gating_tool_is_pinned_in_one_file_only(tool):
+    """Only `requirements-dev.txt` may name `tool==X.Y.Z` so Dependabot bumps cannot split."""
     named = {}
-    for path in (PYPROJECT, CI, PRE_COMMIT):
+    for path in (REQUIREMENTS_DEV, PYPROJECT, CI, PRE_COMMIT):
         versions = _versions_named(tool, path)
         if versions:
             named[path.name] = versions
-    assert named, f"nothing pins {tool}"
-    distinct = set().union(*named.values())
-    assert len(distinct) == 1, (
-        f"{tool} is pinned to more than one version: {named}. "
-        f"Pick one; the whole point is that the hook, CI and a developer's "
-        f"install are the same binary."
+    assert list(named.keys()) == ["requirements-dev.txt"], (
+        f"{tool} must be pinned in requirements-dev.txt alone, got: {named}"
     )
+    assert len(named["requirements-dev.txt"]) == 1
