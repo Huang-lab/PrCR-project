@@ -3,3 +3,8 @@
 data/README.md
 results/README.md
 CONVENTIONS.md
+
+# Synthetic detector fixtures and example genomic locus coordinates (chrN:position).
+tests/test_secret_patterns.sh
+crates/example/src/lib.rs
+crates/example/tests/integration.rs
